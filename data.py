@@ -1,5 +1,6 @@
 """Read HAMS events from Access into a local, rebuildable query index."""
 
+import ast
 import csv
 import errno
 import hashlib
@@ -85,6 +86,29 @@ class DataError(Exception):
     """An error that can be displayed in the local interface."""
 
 
+def mdb_version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _index_version(fingerprint):
+    return "mdb-" + hashlib.sha256(fingerprint.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+@lru_cache(maxsize=32)
+def _legacy_archive_version(index):
+    try:
+        with closing(sqlite3.connect(f"{index.as_uri()}?mode=ro", uri=True)) as connection:
+            row = connection.execute("SELECT fingerprint FROM source_info").fetchone()
+        fingerprint = ast.literal_eval(row[0]) if row else None
+    except (sqlite3.Error, SyntaxError, ValueError):
+        return None
+    if isinstance(fingerprint, tuple) and len(fingerprint) == 7:
+        # A move within the local filesystem preserves the staged MDB's identity and mtime.
+        # Its ctime (metadata change or creation time) may change during a rename.
+        return fingerprint[2:6]
+    return None
+
+
 @lru_cache(maxsize=512)
 def _event_date(value):
     value = value.strip()
@@ -155,7 +179,7 @@ class _AccessFile:
         if snapshot is None:
             self.mark_loading()
         else:
-            self._update("ready", "資料庫已就緒", skipped=snapshot["skipped"])
+            self._update("ready", "資料庫已就緒", skipped=snapshot["skipped"], version=snapshot["id"])
 
     def mark_loading(self):
         self._update("loading", "正在準備門禁記錄…")
@@ -174,13 +198,18 @@ class _AccessFile:
     def _fingerprint(self):
         info = self.source.stat()
         location = self.source.name if self.year is None else os.path.normcase(str(self.source))
-        return repr((INDEX_VERSION, location, info.st_dev, info.st_ino,
-                     info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return repr((INDEX_VERSION, location, *mdb_version(info)))
 
     def _open_index(self):
         connection = sqlite3.connect(f"{self.index.as_uri()}?mode=ro", uri=True)
         connection.row_factory = sqlite3.Row
         return connection
+
+    def _query_version(self, connection):
+        if self.snapshot:
+            return self.snapshot["id"]
+        fingerprint = connection.execute("SELECT fingerprint FROM source_info").fetchone()[0]
+        return _index_version(fingerprint)
 
     def _cached_skipped(self, fingerprint):
         if not self.index.is_file():
@@ -203,7 +232,7 @@ class _AccessFile:
                 skipped = self._cached_skipped(fingerprint)
                 if skipped is None:
                     skipped = self._build(fingerprint)
-            self._update("ready", "資料庫已就緒", skipped=skipped)
+            self._update("ready", "資料庫已就緒", skipped=skipped, version=_index_version(fingerprint))
         except DataError as error:
             self._update("error", str(error))
         except FileNotFoundError:
@@ -231,7 +260,7 @@ class _AccessFile:
                 connection.execute("ANALYZE")
                 connection.commit()
             if self._fingerprint() != fingerprint:
-                raise DataError("建立索引期間 MDB 已更新，請重開查詢網頁以重新讀取。")
+                raise DataError("建立索引期間 MDB 已更新，請等檔案複製完成後再查詢。")
             with temp_index.open("r+b") as index_file:
                 os.fsync(index_file.fileno())
             try:
@@ -327,7 +356,10 @@ class _AccessFile:
                 (year,),
             ):
                 facets[FACETS[row["facet"]]].append(row["value"])
-        return {"source": self.source.name, "years": years, "year": year, **facets}
+            result = {"source": self.source.name, "years": years, "year": year, **facets}
+            if self.year is not None:
+                result["version"] = self._query_version(connection)
+            return result
 
     @staticmethod
     def _where(connection, filters):
@@ -371,7 +403,10 @@ class _AccessFile:
                 f"{where} ORDER BY r.datetime DESC, r.id DESC LIMIT ? OFFSET ?",
                 (*params, page_size, (page - 1) * page_size),
             )
-            return {"rows": [dict(row) for row in rows], "total": total, "page": page, "pageSize": page_size}
+            result = {"rows": [dict(row) for row in rows], "total": total, "page": page, "pageSize": page_size}
+            if self.year is not None:
+                result["version"] = self._query_version(connection)
+            return result
 
     def iter_rows(self, filters):
         with closing(self._open_index()) as connection:
@@ -402,6 +437,7 @@ class AccessData:
         self._revision = 0
         self._manual_sources = {}
         self._stores = {}
+        self._published = {}
         self._requests = {}
         self._catalog = self._catalog_state("loading", "正在搜尋年度 MDB 檔案…")
         if self.source_dir is None:
@@ -434,17 +470,34 @@ class AccessData:
             "years": years,
             "year": year,
         }
-        if self.source_dir is not None:
-            catalog["snapshots"] = {key: store.snapshot for key, store in self._stores.items() if store.snapshot}
         return catalog
+
+    def _available_store(self, store):
+        if store.status()["state"] == "ready":
+            return store
+        return self._published.get(store.year, store)
+
+    def _catalog_status(self):
+        status = {**self._catalog, "years": self._catalog["years"][:]}
+        if self.source_dir is not None:
+            status["snapshots"] = {}
+            status["versions"] = {}
+            for year, candidate in self._stores.items():
+                store = self._available_store(candidate)
+                version = store.status().get("version")
+                if version:
+                    status["versions"][year] = version
+                if store.snapshot:
+                    status["snapshots"][year] = store.snapshot
+        return status
 
     def status(self, year=None):
         if self._local is not None:
             return self._local.status()
         with self._state_lock:
             if year is not None and self._catalog["state"] == "ready":
-                return self._selected_store(year).status()
-            return {**self._catalog, "years": self._catalog["years"][:]}
+                return self._available_store(self._selected_store(year)).status()
+            return self._catalog_status()
 
     def refresh(self, wait=False, force=False):
         """Scan the source directory without loading any MDB files."""
@@ -454,7 +507,7 @@ class AccessData:
             job = self._catalog_job
             if job is None or not job.is_alive():
                 if not force and monotonic() - self._scan_finished < 2:
-                    return {**self._catalog, "years": self._catalog["years"][:]}
+                    return self._catalog_status()
                 if self._catalog["state"] != "ready":
                     self._catalog = self._catalog_state("loading", "正在搜尋年度 MDB 檔案…")
                 job = self._catalog_job = Thread(
@@ -477,12 +530,15 @@ class AccessData:
             if not match or not int(match[1]):
                 continue
             try:
-                payload = json.loads(manifest.read_text(encoding="utf-8"))
+                with manifest.open(encoding="utf-8") as content:
+                    payload = json.load(content)
+                    manifest_mtime = os.fstat(content.fileno()).st_mtime_ns
                 if not isinstance(payload, dict):
                     continue
                 filename = payload.get("file")
                 synced_at = payload.get("synced_at")
                 skipped = payload.get("skipped")
+                archived_version = payload.get("archive_version")
                 if not isinstance(filename, str) or not re.fullmatch(
                     rf"HAMS_{match[1]}-[a-f0-9]{{32}}\.sqlite3", filename
                 ):
@@ -496,7 +552,8 @@ class AccessData:
                 index = folder / filename
                 if index.is_file():
                     snapshots[int(match[1])] = (
-                        index, {"id": index.stem, "syncedAt": synced_at, "skipped": skipped}
+                        index, {"id": index.stem, "syncedAt": synced_at, "skipped": skipped},
+                        archived_version, manifest_mtime,
                     )
             except (OSError, ValueError):
                 continue
@@ -514,37 +571,51 @@ class AccessData:
                         try:
                             if not entry.is_file():
                                 continue
-                            info = entry.stat()
+                            source = Path(entry.path)
+                            # Windows DirEntry.stat omits the underlying file ID.
+                            info = source.stat() if os.name == "nt" else entry.stat()
                         except OSError:
                             continue
                         year = int(match[1])
-                        sources[year] = Path(entry.path)
-                        manual_sources[year] = (
-                            sources[year], info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-                        )
+                        sources[year] = source
+                        manual_sources[year] = (source, mdb_version(info))
         except OSError:
             message = f"無法讀取資料夾 {self.source_dir}。請確認資料夾存在，且有讀取權限。"
         snapshots = self._scan_snapshots()
         with self._state_lock:
-            current = {}
+            published = {}
+            for year, (index, snapshot, _, _) in snapshots.items():
+                source = sources.get(year, self.source_dir / f"HAMS_{year:04d}.mdb")
+                store = self._published.get(year)
+                if store is None or store.source != source or store.index != index or store.snapshot != snapshot:
+                    store = _AccessFile(source, index, year=year, snapshot=snapshot)
+                published[year] = store
+            for year, store in self._published.items():
+                if year not in published:
+                    try:
+                        if store.index.is_file():
+                            published[year] = store
+                    except OSError:
+                        published[year] = store
+
+            current = published.copy()
             for year, source in sources.items():
+                if year in published:
+                    if year not in snapshots:
+                        continue  # Keep the last publication if its manifest was temporarily unreadable.
+                    _, _, archived_version, manifest_mtime = snapshots[year]
+                    version = manual_sources[year][1]
+                    if archived_version is None:
+                        legacy_version = _legacy_archive_version(published[year].index)
+                        if legacy_version == version[:-1] or (legacy_version is None and version[3] <= manifest_mtime):
+                            continue
+                    elif archived_version == list(version):
+                        continue
                 store = self._stores.get(year)
                 if store is None or store.source != source or store.snapshot:
                     store = _AccessFile(source, self.cache_dir / f"access-{year}.sqlite3", self.reader, year)
                 current[year] = store
-            for year, store in self._stores.items():
-                if store.snapshot and year not in snapshots:
-                    try:
-                        if store.index.is_file():
-                            current[year] = store
-                    except OSError:
-                        current[year] = store
-            for year, (index, snapshot) in snapshots.items():
-                store = self._stores.get(year)
-                if store is None or store.index != index:
-                    source = sources.get(year, self.source_dir / f"HAMS_{year:04d}.mdb")
-                    store = _AccessFile(source, index, year=year, snapshot=snapshot)
-                current[year] = store
+            self._published = published
             self._stores = current
             stores = set(current.values())
             self._requests = {store: job for store, job in self._requests.items() if store in stores}
@@ -579,6 +650,9 @@ class AccessData:
                 worker.start()
             else:
                 worker = job[1]
+            available = self._available_store(store)
+            if available is not store:
+                return available, None
             return store, worker
 
     def request_year(self, year=None):

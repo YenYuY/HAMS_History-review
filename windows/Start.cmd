@@ -12,7 +12,7 @@ if not exist "%app%runtime\mdb-reader.jar" goto incomplete
 if not exist "%app%runtime\jackcess.jar" goto incomplete
 if not exist "%app%server.py" goto incomplete
 
-"%app%runtime\python\python.exe" "%app%server.py" --open --source-dir "%source%" --cache-dir "%cache%" --java "%app%runtime\jre\bin\java.exe" --reader-jar "%app%runtime\mdb-reader.jar"
+"%app%runtime\python\python.exe" -X utf8 "%app%server.py" --open --source-dir "%source%" --cache-dir "%cache%" --java "%app%runtime\jre\bin\java.exe" --reader-jar "%app%runtime\mdb-reader.jar"
 set "exit_code=%ERRORLEVEL%"
 if not "%exit_code%"=="0" pause
 exit /b %exit_code%

@@ -161,8 +161,12 @@ class Handler(BaseHTTPRequestHandler):
         data = self.server.data
         if path == "/api/status":
             refresh = params.get("refresh") == "1"
-            if self.server.multi_year and (refresh or params.get("live") == "1"):
-                data.refresh(wait=True, force=refresh)
+            live = params.get("live") == "1"
+            if self.server.multi_year and (refresh or live):
+                status = data.refresh(wait=True, force=refresh)
+                year = requested_year(params) if live else None
+                if year in status["years"]:
+                    data.request_year(year)
             self.send_json(data.status(), extra={"X-Access-Query-App": self.server.app_id})
             return
         if path not in API_PATHS:

@@ -16,7 +16,7 @@ from stat import S_ISDIR
 from time import sleep
 from uuid import uuid4
 
-from data import SNAPSHOT_DIRNAME, YEAR_FILENAME, DataError, _AccessFile, _build_lock
+from data import SNAPSHOT_DIRNAME, YEAR_FILENAME, DataError, _AccessFile, _build_lock, mdb_version
 
 
 LOG = logging.getLogger("hams-sync")
@@ -41,15 +41,11 @@ def select_mdb(source):
     return source, int(match[1])
 
 
-def file_version(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
 def copy_mdb(source, staged):
     before = source.stat()
     shutil.copyfile(source, staged)
     with staged.open("r+b") as mdb:
-        if staged.stat().st_size != before.st_size or file_version(before) != file_version(source.stat()):
+        if staged.stat().st_size != before.st_size or mdb_version(before) != mdb_version(source.stat()):
             raise DataError("複製期間來源 MDB 已變更，請等來源備份完成後再同步。")
         os.fsync(mdb.fileno())
 
@@ -118,10 +114,12 @@ def sync_mdb(source, destination, snapshots, reader):
             if not found and (status["skipped"] or db.execute("SELECT 1 FROM year_counts LIMIT 1").fetchone()):
                 raise DataError(f"找不到有效的 {year} 年門禁紀錄，請檢查來源 MDB。")
 
+        replace_file(copied_mdb, archive)
         metadata = {
             "file": generation,
             "synced_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "skipped": status["skipped"],
+            "archive_version": mdb_version(archive.stat()),
         }
         staged_manifest = work / manifest.name
         with staged_manifest.open("w", encoding="utf-8") as output:
@@ -129,7 +127,6 @@ def sync_mdb(source, destination, snapshots, reader):
             output.flush()
             os.fsync(output.fileno())
 
-        replace_file(copied_mdb, archive)
         replace_file(staged_db, snapshots / generation)
         replace_file(staged_manifest, manifest)
 

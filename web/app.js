@@ -45,7 +45,7 @@ let statusTimer = null;
 let snapshotTimer = null;
 let refreshId = 0;
 let activeSource = "";
-let optionsSnapshotId = null;
+let optionsVersion = null;
 let exporting = false;
 
 function storedTitle() {
@@ -61,8 +61,8 @@ function updateReportTitle() {
 }
 
 async function readApi(path, params, signal) {
-  const query = params?.size ? `?${params}` : "";
-  const response = await fetch(path + query, { signal }).catch(() => {
+  const query = params?.toString();
+  const response = await fetch(query ? `${path}?${query}` : path, { signal }).catch(() => {
     throw new Error("目前無法連到查詢服務，請重試。");
   });
   const data = await response.json().catch(() => {
@@ -237,7 +237,7 @@ function populateYears(available, selected) {
 function populateOptions(data, preserveFilters = false) {
   const selectedYear = yearSelect.value || data.year;
   year = data.year ?? null;
-  optionsSnapshotId = data.snapshot?.id ?? null;
+  optionsVersion = data.version ?? null;
   if (!preserveFilters || data.years.some((value, i) => value !== years[i]) || data.years.length !== years.length) {
     populateYears(data.years, preserveFilters && data.years.includes(Number(selectedYear)) ? selectedYear : year);
   }
@@ -319,21 +319,23 @@ async function refreshPublishedPreview() {
     if (document.hidden || loadingOptions || recordRequest || exporting) return;
     const current = applied;
     const generation = refreshId;
-    const status = await readApi("/api/status", new URLSearchParams({ live: "1" }));
+    const request = new URLSearchParams({ live: "1" });
+    if (year !== null) request.set("year", year);
+    const status = await readApi("/api/status", request);
     const mayRefresh = () => (
       generation === refreshId && current === applied && !loadingOptions && !recordRequest && !exporting
     );
     if (!mayRefresh() || status.state !== "ready") return;
-    const snapshot = status.snapshots?.[year ?? status.year];
-    if (year === null && snapshot) {
-      await loadYear();
+    const version = status.versions?.[year];
+    if (year === null || (!current && version)) {
+      await loadYear(year);
       return;
     }
     if (status.years.some((value, i) => value !== years[i]) || status.years.length !== years.length) {
       const selected = Number(yearSelect.value);
       populateYears(status.years, status.years.includes(selected) ? selected : (year ?? status.year));
     }
-    if (!snapshot || !current || (snapshot.id === current.snapshot?.id && snapshot.id === optionsSnapshotId)) return;
+    if (!version || !current || (version === current.version && version === optionsVersion)) return;
 
     const params = new URLSearchParams(current.params);
     params.set("page", current.page);
@@ -342,11 +344,11 @@ async function refreshPublishedPreview() {
       readApi("/api/options", new URLSearchParams({ year })),
       readApi("/api/records", params),
     ]);
-    if (!mayRefresh() || result.snapshot?.id !== snapshot.id || options.snapshot?.id !== snapshot.id) return;
+    if (!mayRefresh() || result.version !== version || options.version !== version) return;
     if (!result.rows.length && result.page > 1) {
       params.set("page", 1);
       const first = await readApi("/api/records", params);
-      if (!mayRefresh() || first.snapshot?.id !== snapshot.id) return;
+      if (!mayRefresh() || first.version !== version) return;
       Object.assign(result, first);
     }
     populateOptions(options, true);
@@ -377,7 +379,7 @@ async function initialize() {
       const params = refresh ? new URLSearchParams({ refresh: "1" }) : undefined;
       const status = await readApi("/api/status", params);
       if (refreshId !== current) return;
-      if (status.snapshots && snapshotTimer === null) {
+      if (status.versions && snapshotTimer === null) {
         snapshotTimer = setTimeout(refreshPublishedPreview, 10_000);
       }
       updateSource(status);
